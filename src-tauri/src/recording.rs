@@ -124,47 +124,34 @@ fn countdown_window(
     bounds: windows::Win32::Foundation::RECT,
     label: &str,
 ) -> Result<()> {
-    let app2 = app.clone();
     let mut url = tauri::Url::parse("https://captrain.invalid/index.html").map_err(err)?;
     url.query_pairs_mut()
         .append_pair("countdown", "1")
         .append_pair("target", label);
     let route = format!("index.html?{}", url.query().unwrap());
-    let (tx, rx) = mpsc::sync_channel(1);
-    app.run_on_main_thread(move || {
-        let result: Result<()> = (|| {
-            let window = WebviewWindowBuilder::new(
-                &app2,
-                "recording-countdown",
-                WebviewUrl::App(route.into()),
-            )
-            .title("Captrain recording countdown")
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .visible(false)
-            .build()
-            .map_err(err)?;
-            window.set_content_protected(true).map_err(err)?;
-            window
-                .set_position(PhysicalPosition::new(bounds.left, bounds.top))
-                .map_err(err)?;
-            window
-                .set_size(PhysicalSize::new(
-                    (bounds.right - bounds.left) as u32,
-                    (bounds.bottom - bounds.top) as u32,
-                ))
-                .map_err(err)?;
-            window.show().map_err(err)?;
-            window.set_focus().map_err(err)?;
-            Ok(())
-        })();
-        let _ = tx.send(result);
-    })
-    .map_err(err)?;
-    rx.recv_timeout(Duration::from_secs(10)).map_err(err)?
+    // The recording worker lets Tauri dispatch WebView2 creation to the UI thread.
+    let window = WebviewWindowBuilder::new(app, "recording-countdown", WebviewUrl::App(route.into()))
+        .title("Captrain recording countdown")
+        .decorations(false)
+        .transparent(true)
+        .content_protected(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .visible(false)
+        .build()
+        .map_err(err)?;
+    window
+        .set_position(PhysicalPosition::new(bounds.left, bounds.top))
+        .map_err(err)?;
+    window
+        .set_size(PhysicalSize::new(
+            (bounds.right - bounds.left) as u32,
+            (bounds.bottom - bounds.top) as u32,
+        ))
+        .map_err(err)?;
+    window.show().map_err(err)?;
+    window.set_focus().map_err(err)
 }
 
 fn dimensions(w: u32, h: u32, limit: u32) -> Result<(u32, u32)> {
@@ -185,13 +172,15 @@ fn dimensions(w: u32, h: u32, limit: u32) -> Result<(u32, u32)> {
     }
     Ok((w, h))
 }
-fn bitrate(w: u32, h: u32, fps: u32, quality: &str) -> u32 {
-    let factor = match quality {
-        "standard" => 10,
-        "maximum" => 24,
-        _ => 16,
+fn encoder_settings(w: u32, h: u32, fps: u32, quality: &str) -> (u32, u32) {
+    let (factor, software_quality) = match quality {
+        "standard" => (10, 70),
+        "maximum" => (32, 92),
+        _ => (20, 82),
     };
-    (w as u64 * h as u64 * fps as u64 * factor / 100).clamp(2_000_000, 120_000_000) as u32
+    let bitrate =
+        (w as u64 * h as u64 * fps as u64 * factor / 100).clamp(2_000_000, 120_000_000) as u32;
+    (bitrate, software_quality)
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -210,6 +199,7 @@ pub struct View {
 pub struct Session {
     pub view: View,
     control: Option<mpsc::SyncSender<String>>,
+    island_opening: bool,
     // Display the island is snapped to, and the logical size its content needs.
     island_display: Option<String>,
     island_size: (f64, f64),
@@ -222,6 +212,7 @@ impl Default for Session {
                 ..Default::default()
             },
             control: None,
+            island_opening: false,
             island_display: None,
             island_size: (240.0, 44.0),
         }
@@ -261,19 +252,26 @@ pub fn open_setup(app: &AppHandle, toggle: bool) -> Result<()> {
 }
 /// Creates the capture-excluded controls window; it stays hidden until its first layout.
 fn show_island(app: &AppHandle, report: bool) {
-    let app2 = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if app2.get_webview_window(ISLAND).is_some() {
+    let state = app.state::<Arc<AppState>>();
+    {
+        let mut session = state.video.lock().unwrap();
+        if session.island_opening || app.get_webview_window(ISLAND).is_some() {
             return;
         }
+        session.island_opening = true;
+    }
+    // run_on_main_thread executes inline in synchronous UI callbacks, where WebView2 can deadlock.
+    let app = app.clone();
+    std::thread::spawn(move || {
         let result = WebviewWindowBuilder::new(
-            &app2,
+            &app,
             ISLAND,
             WebviewUrl::App("index.html?island=1".into()),
         )
         .title("Captrain recording controls")
         .decorations(false)
         .transparent(true)
+        .content_protected(true)
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -281,15 +279,15 @@ fn show_island(app: &AppHandle, report: bool) {
         .visible(false)
         .focused(false)
         .build()
-        .map_err(err)
-        .and_then(|w| w.set_content_protected(true).map_err(err));
+        .map_err(err);
+        let state = app.state::<Arc<AppState>>();
+        state.video.lock().unwrap().island_opening = false;
         if let (Err(e), true) = (result, report) {
-            let state = app2.state::<Arc<AppState>>();
             let mut shelf = state.shelf.lock().unwrap();
             shelf.begin();
             shelf.finish(false, Some(e), Instant::now(), false);
             drop(shelf);
-            shelf_window::apply(&app2, false);
+            shelf_window::apply(&app, false);
         }
     });
 }
@@ -677,7 +675,7 @@ pub fn start_recording(window: WebviewWindow, app: AppHandle, options: Options) 
         show_island(&app, false);
     }
     std::thread::spawn(move || {
-        let mut path = PathBuf::new();
+        let mut attempted_paths = Vec::new();
         let result: Result<Option<crate::library::Item>> = (|| {
             let (x, y, w, h) = if options.kind == Kind::Region {
                 let Some(rect) = capture::select_region(&app, &state, &display)? else {
@@ -795,21 +793,37 @@ pub fn start_recording(window: WebviewWindow, app: AppHandle, options: Options) 
                 shelf_window::apply(&app, false);
             }
             let settings = state.settings.lock().unwrap().value.clone();
-            let id = uuid::Uuid::new_v4().to_string();
-            path = state
-                .library
-                .lock()
-                .unwrap()
-                .root
-                .join("recordings")
-                .join(format!("{id}.mp4"));
-            let config = serde_json::json!({ "operation": "record", "path": path, "device": display.id,
+            let directory = state.library.lock().unwrap().root.join("recordings");
+            let (bitrate, encoder_quality) =
+                encoder_settings(ow, oh, options.fps, &options.quality);
+            let mut config = serde_json::json!({ "operation": "record", "device": display.id,
                 "window": target.unwrap_or(0), "x": x, "y": y, "width": w, "height": h,
-                "outputWidth": ow, "outputHeight": oh, "fps": options.fps,
-                "bitrate": bitrate(ow, oh, options.fps, &options.quality), "cursor": options.cursor,
+                "crop": options.kind == Kind::Region, "outputWidth": ow, "outputHeight": oh,
+                "fps": options.fps, "bitrate": bitrate, "encoderQuality": encoder_quality, "cursor": options.cursor,
                 "systemAudio": options.system_audio, "microphone": options.microphone,
                 "camera": options.camera, "corner": options.corner, "cameraSize": options.camera_size });
-            run(&app, &state, &options, config, rx)?;
+            let mut startup_error = None;
+            let id = loop {
+                let hardware_encoding = startup_error.is_none();
+                let id = uuid::Uuid::new_v4().to_string();
+                let path = directory.join(format!("{id}.mp4"));
+                config["path"] = serde_json::to_value(&path).map_err(err)?;
+                config["hardwareEncoding"] = hardware_encoding.into();
+                attempted_paths.push(path);
+                match run_attempt(&app, &state, &options, &config, &rx) {
+                    Ok(true) => break id,
+                    Ok(false) => return Ok(None),
+                    Err((error, true)) if hardware_encoding => startup_error = Some(error),
+                    Err((error, _)) => {
+                        return Err(match startup_error {
+                            Some(first) => {
+                                format!("{first} Software encoder retry failed. {error}")
+                            }
+                            None => error,
+                        });
+                    }
+                }
+            };
             let mut library = state.library.lock().unwrap();
             let folder = settings
                 .folder_for(Kind::Video)
@@ -848,14 +862,15 @@ pub fn start_recording(window: WebviewWindow, app: AppHandle, options: Options) 
                 (true, None)
             }
             Ok(None) => (false, None),
-            Err(e) => (
-                false,
-                Some(if path.is_file() {
-                    format!("{e} Partial recording retained at {}", path.display())
-                } else {
-                    e
-                }),
-            ),
+            Err(mut error) => {
+                for path in attempted_paths.iter().filter(|path| path.is_file()) {
+                    error.push_str(&format!(
+                        " Partial recording retained at {}",
+                        path.display()
+                    ));
+                }
+                (false, Some(error))
+            }
         };
         publish(
             &app,
@@ -883,19 +898,26 @@ pub fn start_recording(window: WebviewWindow, app: AppHandle, options: Options) 
     Ok(())
 }
 
-fn run(
+// A cancelled start returns Ok(false). The error flag permits retrying before capture went live.
+fn run_attempt(
     app: &AppHandle,
     state: &AppState,
     options: &Options,
-    config: serde_json::Value,
-    controls: mpsc::Receiver<String>,
-) -> Result<()> {
-    let mut child = helper(app)?.spawn().map_err(err)?;
+    config: &serde_json::Value,
+    controls: &mpsc::Receiver<String>,
+) -> std::result::Result<bool, (String, bool)> {
+    if controls.try_recv().is_ok_and(|action| action == "stop") {
+        return Ok(false);
+    }
+    let mut child = helper(app)
+        .map_err(|e| (e, false))?
+        .spawn()
+        .map_err(|e| (err(e), false))?;
     let mut input = child.stdin.take().unwrap();
     if let Err(e) = writeln!(input, "{config}") {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(err(e));
+        return Err((err(e), true));
     }
     let output = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::sync_channel(8);
@@ -913,10 +935,13 @@ fn run(
     let mut active = false;
     let mut stopping = None;
     let mut last_event = Instant::now();
-    let result = loop {
+    let result: Result<bool> = loop {
         if let Ok(action) = controls.try_recv() {
-            if action == "stop" && stopping.is_none() {
-                stopping = Some(Instant::now());
+            if action == "stop" {
+                if !active {
+                    break Ok(false);
+                }
+                stopping.get_or_insert_with(Instant::now);
             }
             if let Err(e) = writeln!(input, "{action}") {
                 break Err(err(e));
@@ -926,12 +951,16 @@ fn run(
             Ok(Ok(mut view)) => {
                 last_event = Instant::now();
                 if view.status == "complete" {
-                    break Ok(());
+                    break if active {
+                        Ok(true)
+                    } else {
+                        Err("The recorder finished without starting capture.".into())
+                    };
                 }
                 if view.status == "error" {
                     break Err(view.error.unwrap_or("Recording failed.".into()));
                 }
-                if view.status == "idle" {
+                if view.status == "idle" || (!active && view.status == "finishing") {
                     continue;
                 }
                 if view.status == "recording" {
@@ -959,12 +988,28 @@ fn run(
     drop(input);
     // Never leave an orphan process holding the microphone or camera.
     let deadline = Instant::now() + Duration::from_secs(3);
-    while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    result.map_err(|mut error| {
+        if let Some(code) = status
+            .and_then(|status| status.code())
+            .filter(|&code| code != 0 && code != 1)
+        {
+            error.push_str(&format!(" Recorder exit code 0x{:08X}.", code as u32));
+        }
+        (error, !active)
+    })
 }
 
 #[tauri::command]
@@ -1032,7 +1077,20 @@ mod tests {
         assert_eq!(dimensions(1920, 1080, 0).unwrap(), (1920, 1080));
         assert!(dimensions(1, 100, 0).is_err());
         assert!(dimensions(2, 4000, 720).is_err());
-        assert!(bitrate(1920, 1080, 60, "maximum") > bitrate(1920, 1080, 60, "high"));
+    }
+
+    #[test]
+    fn recording_presets_increase_bitrate_and_software_quality() {
+        assert_eq!(
+            encoder_settings(1920, 1080, 60, "standard"),
+            (12_441_600, 70)
+        );
+        assert_eq!(encoder_settings(1920, 1080, 60, "high"), (24_883_200, 82));
+        assert_eq!(
+            encoder_settings(1920, 1080, 60, "maximum"),
+            (39_813_120, 92)
+        );
+        assert_eq!(encoder_settings(7680, 4320, 60, "maximum").0, 120_000_000);
     }
     #[test]
     fn island_display_steps_wrap_across_monitors() {

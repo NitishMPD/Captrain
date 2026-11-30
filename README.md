@@ -4,7 +4,13 @@
 
 # Captrain
 
-A Windows capture utility that lives on the edge of the screen. Click the bar to open your shelf, or capture from another application with a global shortcut. A committed capture reveals the shelf for three seconds without activating it. Hover pauses dismissal; clicking inside keeps it open.
+A free, open-source Windows capture utility that lives on the edge of the screen. Click the bar to open your shelf, or capture from another application with a global shortcut. A committed capture reveals the shelf for three seconds without activating it. Hover pauses dismissal; clicking inside keeps it open.
+
+**[Download the latest Windows installer](https://github.com/NitishMPD/Captrain/releases/latest)** (Windows 11 x64). The installer is not code-signed, so Windows SmartScreen may show a warning on first run: choose **More info → Run anyway**. After the first install, updates arrive inside the app.
+
+<p align="center">
+  <img src="docs/screenshot.png" alt="Captrain shelf in grid view with screen captures, saved websites and a saved folder" width="440">
+</p>
 
 ## Run locally
 
@@ -157,3 +163,7 @@ No release build, branch, push or deployment was performed. The source icon and 
 Settings ? Cloud backup connects your own Google account using a Desktop OAuth JSON imported locally. Enable the Google Drive API and create the OAuth client first; follow [Google Drive setup](docs/google-drive-setup.md). The example configuration is in [cloud/oauth-client.example.json](cloud/oauth-client.example.json); save the real downloaded file as gitignored `cloud/oauth-client.json` and import it through Settings. No Captrain backend or storage subscription is required; Google's account storage and API limits apply.
 
 Choose screenshots, web links and optionally videos. Existing history is opt-in. While Captrain runs, selected changes back up within the next minute; pause and manual backup are available. Restore missing items adds cloud items without overwriting local entries. Local deletion and disconnect keep cloud copies. This release provides backup/restore rather than automatic two-way sync. Local paths, Windows folder links and device settings are excluded. Credentials are encrypted for the current Windows user. No live Google account was connected during source verification.
+
+## License
+
+[MIT](LICENSE). The bundled recording helper uses ScreenRecorderLib, also MIT; see `recorder/ScreenRecorderLib.LICENSE.txt`.

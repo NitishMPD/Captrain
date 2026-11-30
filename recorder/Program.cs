@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using ScreenRecorderLib;
 
@@ -31,6 +32,9 @@ internal static class Program
         public int outputHeight { get; set; }
         public int fps { get; set; }
         public int bitrate { get; set; }
+        public int encoderQuality { get; set; } = 70;
+        public bool hardwareEncoding { get; set; } = true;
+        public bool crop { get; set; } = true;
         public bool cursor { get; set; }
         public bool systemAudio { get; set; }
         public string microphone { get; set; }
@@ -57,7 +61,8 @@ internal static class Program
             }
             if (request.operation != "record" || request.width < 2 || request.height < 2 ||
                 request.outputWidth < 2 || request.outputHeight < 2 ||
-                (request.fps != 30 && request.fps != 60) || request.bitrate < 1000000)
+                (request.fps != 30 && request.fps != 60) || request.bitrate < 1000000 ||
+                request.encoderQuality < 1 || request.encoderQuality > 100)
                 throw new ArgumentException("Invalid recording configuration.");
 
             RecordingSourceBase source;
@@ -66,11 +71,15 @@ internal static class Program
                     IsCursorCaptureEnabled = request.cursor, IsBorderRequired = true
                 };
             else
-                source = new DisplayRecordingSource(request.device) {
+            {
+                var display = new DisplayRecordingSource(request.device) {
                     RecorderApi = RecorderApi.WindowsGraphicsCapture,
-                    IsCursorCaptureEnabled = request.cursor, IsBorderRequired = true,
-                    SourceRect = new ScreenRect(request.x, request.y, request.width, request.height)
+                    IsCursorCaptureEnabled = request.cursor, IsBorderRequired = true
                 };
+                if (request.crop)
+                    display.SourceRect = new ScreenRect(request.x, request.y, request.width, request.height);
+                source = display;
+            }
 
             var audio = new List<AudioSourceBase>();
             if (request.systemAudio)
@@ -99,11 +108,13 @@ internal static class Program
                     Stretch = StretchMode.Uniform, IsVideoFramePreviewEnabled = false
                 },
                 VideoEncoderOptions = new VideoEncoderOptions {
-                    Encoder = new H264VideoEncoder { EncoderProfile = H264Profile.High, BitrateMode = H264BitrateControlMode.CBR },
-                    Framerate = request.fps, Bitrate = request.bitrate,
-                    // shortcut: Windows selects the transform; verify the actual encoder before promising hardware-only recording.
-                    IsFixedFramerate = true, IsHardwareEncodingEnabled = true,
-                    IsLowLatencyEnabled = true, IsThrottlingDisabled = false,
+                    Encoder = new H264VideoEncoder {
+                        EncoderProfile = H264Profile.High,
+                        BitrateMode = request.hardwareEncoding ? H264BitrateControlMode.UnconstrainedVBR : H264BitrateControlMode.Quality
+                    },
+                    Framerate = request.fps, Bitrate = request.bitrate, Quality = request.encoderQuality,
+                    IsFixedFramerate = true, IsHardwareEncodingEnabled = request.hardwareEncoding,
+                    IsLowLatencyEnabled = false, IsThrottlingDisabled = false,
                     IsFragmentedMp4Enabled = true, IsMp4FastStartEnabled = false
                 },
                 AudioOptions = new AudioOptions { IsAudioEnabled = audio.Count > 0, AudioSources = audio, Channels = AudioChannels.Stereo, Bitrate = AudioBitrate.bitrate_192kbps },
@@ -113,49 +124,68 @@ internal static class Program
             };
 
             using (var recorder = Recorder.CreateRecorder(options))
-            using (var finished = new ManualResetEventSlim())
             {
+                var controlLock = new object();
+                var finished = new TaskCompletionSource<bool>();
                 var clock = new Stopwatch();
                 string status = "starting";
-                bool failed = false;
+                void Finish(string error)
+                {
+                    lock (OutputLock)
+                    {
+                        if (finished.Task.IsCompleted) return;
+                        if (error == null)
+                            Send(new { status = "complete", elapsedMs = clock.ElapsedMilliseconds, frames = Math.Max(0, recorder.CurrentFrameNumber) });
+                        else
+                            Send(new { status = "error", error });
+                        finished.SetResult(error == null);
+                    }
+                }
+
                 recorder.OnStatusChanged += (_, e) => {
                     lock (OutputLock)
                     {
+                        if (finished.Task.IsCompleted) return;
                         status = e.Status.ToString().ToLowerInvariant();
                         if (e.Status == RecorderStatus.Recording) clock.Start(); else clock.Stop();
                         Send(new { status, elapsedMs = clock.ElapsedMilliseconds, frames = Math.Max(0, recorder.CurrentFrameNumber) });
                     }
                 };
-                recorder.OnRecordingComplete += (_, e) => {
-                    Send(new { status = "complete", elapsedMs = clock.ElapsedMilliseconds, frames = Math.Max(0, recorder.CurrentFrameNumber) });
-                    finished.Set();
-                };
-                recorder.OnRecordingFailed += (_, e) => {
-                    failed = true;
-                    Send(new { status = "error", error = e.Error });
-                    finished.Set();
-                };
+                recorder.OnRecordingComplete += (_, e) => Finish(null);
+                recorder.OnRecordingFailed += (_, e) => Finish(e.Error ?? "Recording failed.");
                 recorder.Record(request.path);
                 var controls = new Thread(() => {
                     try
                     {
-                        string command;
-                        while ((command = Console.ReadLine()) != null && !finished.IsSet)
+                        while (true)
                         {
-                            if (command == "pause") recorder.Pause();
-                            else if (command == "resume") recorder.Resume();
-                            else if (command == "stop") { recorder.Stop(); return; }
+                            var command = Console.ReadLine();
+                            lock (controlLock)
+                            {
+                                if (finished.Task.IsCompleted) return;
+                                if (command == "pause") recorder.Pause();
+                                else if (command == "resume") recorder.Resume();
+                                else if (command == "stop" || command == null)
+                                {
+                                    recorder.Stop(); // Parent death closes stdin: finalize the file.
+                                    return;
+                                }
+                            }
                         }
-                        if (!finished.IsSet) recorder.Stop(); // Parent death closes stdin: finalize the file.
                     }
-                    catch (Exception e) { Send(new { status = "error", error = e.Message }); finished.Set(); }
+                    catch (Exception e) { Finish(e.Message); }
                 }) { IsBackground = true };
                 controls.Start();
-                while (!finished.Wait(1000))
+                while (!finished.Task.Wait(1000))
                 {
-                    lock (OutputLock) Send(new { status, elapsedMs = clock.ElapsedMilliseconds, frames = Math.Max(0, recorder.CurrentFrameNumber) });
+                    lock (OutputLock)
+                    {
+                        if (!finished.Task.IsCompleted)
+                            Send(new { status, elapsedMs = clock.ElapsedMilliseconds, frames = Math.Max(0, recorder.CurrentFrameNumber) });
+                    }
                 }
-                return failed ? 1 : 0;
+                // Let an in-flight command return before disposing the native recorder.
+                lock (controlLock) { return finished.Task.Result ? 0 : 1; }
             }
         }
         catch (Exception e) { Send(new { status = "error", error = e.Message }); return 1; }
